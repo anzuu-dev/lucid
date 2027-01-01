@@ -20,6 +20,8 @@ Item {
     property string undoToken: ""
     property var entries: []
     property var collapsed: ({})
+    property bool showAllTypes: false
+    property int visibleLimit: 80
     property Item hoveredRow: null
     property var selection: []
     property string selectionTitle: ""
@@ -27,31 +29,50 @@ Item {
     property var choices: []
 
     readonly property string search: query.trim().toLowerCase()
-    readonly property var groups: ["Web & email", "Documents", "Images", "Video", "Audio", "Other"]
+    readonly property var matchingEntries: entries.filter(it => {
+        if (!search) return showAllTypes || it.common;
+        const terms = [groupFor(it.mime), it.label, it.mime, it.extensions, handlerName(it),
+                       ...(it.aliases || []), ...(it.patterns || []),
+                       ...it.choices.map(choice => choice.name)].join(" ").toLowerCase();
+        return search.split(/\s+/).every(word => terms.includes(word));
+    })
+    readonly property var visibleEntries: matchingEntries.slice(0, visibleLimit)
+    readonly property var groups: ["Web & email", "Documents", "Images", "Video", "Audio", "Archives", "Other"]
         .map(label => {
-            const all = entries.filter(it => groupFor(it.mime) === label);
-            const shown = all.filter(it => !search ||
-                [label, it.label, it.mime, it.extensions, handlerName(it)].join(" ").toLowerCase().includes(search));
-            const ids = new Set(all.map(it => it.active));
-            return { label: label, all: all, shown: shown,
-                     summary: ids.size > 1 ? "Mixed" : all.length ? handlerName(all[0]) : "" };
+            const shown = visibleEntries.filter(it => groupFor(it.mime) === label);
+            const ids = new Set(shown.map(it => it.active));
+            return { label: label, shown: shown,
+                     summary: ids.size > 1 ? "Mixed" : shown.length ? handlerName(shown[0]) : "" };
         }).filter(group => group.shown.length)
+
+    onSearchChanged: {
+        visibleLimit = 80;
+        list.contentY = 0;
+    }
+    onShowAllTypesChanged: {
+        visibleLimit = 80;
+        list.contentY = 0;
+    }
 
     function groupFor(mime) {
         if (mime.startsWith("x-scheme-handler/") || mime === "text/html") return "Web & email";
-        if (mime === "application/pdf" || mime.startsWith("text/")) return "Documents";
         if (mime.startsWith("image/")) return "Images";
         if (mime.startsWith("video/")) return "Video";
         if (mime.startsWith("audio/")) return "Audio";
+        if (mime.startsWith("text/") || /pdf|epub|spreadsheet|wordprocessing|presentation|opendocument|msword|ms-excel|ms-powerpoint|rtf/.test(mime)) return "Documents";
+        if (/^application\/(zip|gzip|vnd\.rar|x-(7z|rar|tar|compressed-tar|bzip|xz|zstd))/.test(mime)) return "Archives";
         return "Other";
     }
 
     function handler(entry) { return entry.choices.find(it => it.id === entry.active); }
-    function handlerName(entry) { return handler(entry)?.name || entry.active || "No default selected"; }
+    function handlerName(entry) {
+        return handler(entry)?.name || entry.active ||
+            (entry.choices.length ? "No default selected" : "No registered app");
+    }
     function supported(entry, id) { return entry.choices.some(it => it.id === id); }
 
     function refresh() {
-        if (!app || busy || changing) return;
+        if (!app?.ready || busy || changing) return;
         busy = true;
         app.call("apps_defaults", {}, res => {
             busy = false;
@@ -114,6 +135,14 @@ Item {
     }
     Component.onCompleted: if (active && !entries.length) refresh()
 
+    Connections {
+        target: page.app
+        function onReadyChanged() {
+            if (!page.app.ready)
+                page.undoToken = "";
+        }
+    }
+
     component AppIcon: Item {
         property string iconName: ""
         implicitWidth: Theme.dp(26)
@@ -140,11 +169,27 @@ Item {
         anchors.margins: Theme.dp(20)
         spacing: Theme.dp(10)
 
-        TextField {
+        Row {
             width: parent.width
-            variant: "search"
-            placeholder: "Search by file type or app name…"
-            onTextChanged: page.query = text
+            spacing: Theme.dp(8)
+            TextField {
+                width: Math.max(0, parent.width - typeScope.implicitWidth - parent.spacing)
+                variant: "search"
+                placeholder: "Search all file types or apps…"
+                onTextChanged: page.query = text
+            }
+            Button {
+                id: typeScope
+                anchors.verticalCenter: parent.verticalCenter
+                text: page.showAllTypes ? "Common types" : "All types"
+                size: "s"
+                variant: "outlined"
+                disabled: !!page.search
+                activeFocusOnTab: !disabled
+                onClicked: page.showAllTypes = !page.showAllTypes
+                Keys.onReturnPressed: clicked()
+                Keys.onSpacePressed: clicked()
+            }
         }
 
         Item {
@@ -238,13 +283,13 @@ Item {
                                 Button {
                                     id: changeAll
                                     anchors.right: parent.right
-                                    text: "Change all"
+                                    text: "Change shown"
                                     size: "xs"
                                     variant: "outlined"
                                     disabled: page.busy || page.changing ||
-                                        !section.modelData.all.some(it => it.choices.length)
+                                        !section.modelData.shown.some(it => it.choices.length)
                                     activeFocusOnTab: !disabled
-                                    onClicked: page.openChooser(section.modelData.label, section.modelData.all)
+                                    onClicked: page.openChooser(section.modelData.label, section.modelData.shown)
                                     Keys.onReturnPressed: clicked()
                                     Keys.onSpacePressed: clicked()
                                 }
@@ -315,6 +360,16 @@ Item {
                             }
                         }
                     }
+                }
+                Button {
+                    visible: page.visibleEntries.length < page.matchingEntries.length
+                    text: "Show more file types"
+                    size: "s"
+                    variant: "outlined"
+                    activeFocusOnTab: visible
+                    onClicked: page.visibleLimit += 80
+                    Keys.onReturnPressed: clicked()
+                    Keys.onSpacePressed: clicked()
                 }
                 LText {
                     visible: !page.busy && !page.loadError && !page.groups.length

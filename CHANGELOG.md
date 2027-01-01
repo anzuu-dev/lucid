@@ -2,6 +2,11 @@
 
 All notable changes to Lucid are recorded here, newest first.
 
+## v1.21.3 — 2027-01-01
+
+LucidCare now lists the installed file types, with common formats first. Search the full catalog by extension, MIME type or app, then change handlers for one type or the visible types in a category.
+
+
 ## v1.21.2 — 2026-12-02
 
 **A screen that dozes, an app for your printers, and ten lock screens.** When

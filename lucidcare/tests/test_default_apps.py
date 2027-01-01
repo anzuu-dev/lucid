@@ -62,6 +62,28 @@ class DefaultAppsTests(unittest.TestCase):
         self.assertFalse(self.batch.undo("token")["ok"])
         self.assertEqual(self.path.read_bytes(), b"newer")
 
+    def test_catalog_discovers_custom_extensions_and_merges_aliases(self):
+        root = self.path.parent / "data"
+        mime_dir = root / "mime"
+        mime_dir.mkdir(parents=True)
+        (mime_dir / "types").write_text("application/x-project-file\n")
+        (mime_dir / "aliases").write_text("application/x-old-project application/x-project-file\n")
+        (mime_dir / "globs2").write_text("50:application/x-old-project:*.project\n")
+
+        with patch.dict("os.environ", {"XDG_DATA_HOME": str(root), "XDG_DATA_DIRS": str(root)}):
+            catalog, supported = apps.association_catalog()
+            with patch.object(apps, "mime_handlers", return_value=("", ["editor.desktop"])), \
+                    patch.object(apps, "set_default_app", return_value={"ok": True}) as save:
+                result = self.batch.apply([{"mime": "application/x-project-file", "previous": ""}],
+                                          "editor.desktop")
+
+        self.assertEqual(catalog["application/x-project-file"]["extensions"], ".project")
+        self.assertEqual(catalog["application/x-project-file"]["aliases"], ["application/x-old-project"])
+        self.assertNotIn("application/x-old-project", catalog)
+        self.assertIn("application/x-project-file", supported)
+        self.assertEqual(result["changed"], ["application/x-project-file"])
+        save.assert_called_once_with("application/x-project-file", "editor.desktop", "")
+
     def test_mime_parser_deduplicates_registered_and_recommended_apps(self):
         output = ('Default application for “video/mp4”: vlc.desktop\n'
                   'Registered applications:\n\tvlc.desktop\n\tmpv.desktop\n'

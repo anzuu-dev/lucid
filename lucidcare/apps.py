@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import configparser
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import hashlib
 import json
@@ -416,30 +417,140 @@ def uninstall(item_id: str, source: str, scope: str, token: str) -> dict[str, An
 
 # Use separate MIME types even when they look similar in the UI. Selecting an
 # MP4 handler must not silently change MKV, or HTTPS change HTTP.
-DEFAULT_TYPES = (
+COMMON_TYPES = (
     ("video/mp4", "MP4 video", ".mp4"),
     ("video/x-matroska", "Matroska video", ".mkv"),
     ("video/webm", "WebM video", ".webm"),
+    ("video/quicktime", "QuickTime video", ".mov"),
+    ("video/x-msvideo", "AVI video", ".avi"),
     ("audio/mpeg", "MP3 audio", ".mp3"),
     ("audio/flac", "FLAC audio", ".flac"),
     ("audio/x-wav", "WAV audio", ".wav"),
+    ("audio/mp4", "M4A audio", ".m4a"),
+    ("audio/ogg", "Ogg audio", ".ogg, .opus"),
     ("image/jpeg", "JPEG image", ".jpg, .jpeg"),
     ("image/png", "PNG image", ".png"),
     ("image/webp", "WebP image", ".webp"),
     ("image/svg+xml", "SVG image", ".svg"),
+    ("image/gif", "GIF image", ".gif"),
+    ("image/tiff", "TIFF image", ".tif, .tiff"),
+    ("image/avif", "AVIF image", ".avif"),
+    ("image/heic", "HEIC image", ".heic, .heif"),
+    ("image/vnd.adobe.photoshop", "Photoshop document", ".psd"),
     ("application/pdf", "PDF document", ".pdf"),
     ("text/plain", "Plain text", ".txt"),
+    ("text/markdown", "Markdown", ".md, .markdown"),
+    ("text/csv", "CSV spreadsheet", ".csv"),
+    ("application/msword", "Word document", ".doc"),
+    ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "Word document", ".docx"),
+    ("application/vnd.ms-excel", "Excel workbook", ".xls"),
+    ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "Excel workbook", ".xlsx"),
+    ("application/vnd.ms-powerpoint", "PowerPoint presentation", ".ppt"),
+    ("application/vnd.openxmlformats-officedocument.presentationml.presentation", "PowerPoint presentation", ".pptx"),
+    ("application/vnd.oasis.opendocument.text", "OpenDocument text", ".odt"),
+    ("application/vnd.oasis.opendocument.spreadsheet", "OpenDocument spreadsheet", ".ods"),
+    ("application/vnd.oasis.opendocument.presentation", "OpenDocument presentation", ".odp"),
+    ("application/epub+zip", "EPUB book", ".epub"),
+    ("application/json", "JSON file", ".json"),
+    ("application/yaml", "YAML file", ".yaml, .yml"),
     ("application/zip", "ZIP archive", ".zip"),
     ("application/vnd.rar", "RAR archive", ".rar"),
     ("application/x-7z-compressed", "7z archive", ".7z"),
     ("application/gzip", "gzip archive", ".gz"),
+    ("application/x-tar", "Tar archive", ".tar"),
+    ("application/x-compressed-tar", "Compressed tar archive", ".tar.gz, .tgz"),
     ("text/html", "HTML file", ".html"),
     ("x-scheme-handler/http", "HTTP links", "http://"),
     ("x-scheme-handler/https", "HTTPS links", "https://"),
     ("x-scheme-handler/mailto", "Email links", "mailto:"),
     ("inode/directory", "Folder", ""),
 )
-DEFAULT_MIMES = {row[0] for row in DEFAULT_TYPES}
+MIME_TYPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_-]*/[A-Za-z0-9][A-Za-z0-9.+_-]*")
+
+
+def association_catalog() -> tuple[dict[str, dict[str, Any]], set[str]]:
+    """Read the installed MIME database and collapse equivalent aliases."""
+    home = Path.home()
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share")
+    data_dirs = (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    config_dirs = (os.environ.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":")
+    data_roots = [data_home, *(Path(root) for root in data_dirs if root)]
+
+    def lines(path: Path) -> list[str]:
+        try:
+            return path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return []
+
+    types = {mime for mime, _, _ in COMMON_TYPES}
+    aliases: dict[str, str] = {}
+    globs: dict[str, dict[str, int]] = {}
+    for root in data_roots:
+        mime_dir = root / "mime"
+        types.update(lines(mime_dir / "types"))
+        for line in lines(mime_dir / "aliases"):
+            fields = line.split()
+            if len(fields) == 2 and all(MIME_TYPE.fullmatch(field) for field in fields):
+                aliases.setdefault(*fields)
+        for line in lines(mime_dir / "globs2"):
+            fields = line.split(":", 3)
+            if len(fields) < 3 or not fields[0].isdigit():
+                continue
+            weight, mime, glob = fields[:3]
+            globs.setdefault(mime, {}).setdefault(glob, int(weight))
+    config_roots = [config_home, *(Path(root) for root in config_dirs if root)]
+    for root in [*config_roots, *(root / "applications" for root in data_roots)]:
+        for path in [*root.glob("*mimeapps.list"), root / "defaults.list", root / "mimeinfo.cache"]:
+            types.update(line.partition("=")[0].strip() for line in lines(path) if "=" in line)
+
+    def canonical(mime: str) -> str:
+        seen = set()
+        while mime in aliases and mime not in seen:
+            seen.add(mime)
+            mime = aliases[mime]
+        return mime
+
+    types = {mime for mime in types | aliases.keys() | globs.keys() if MIME_TYPE.fullmatch(mime)}
+    catalog: dict[str, dict[str, Any]] = {}
+    for mime in sorted(types):
+        key = canonical(mime)
+        item = catalog.setdefault(key, {"mime": key, "label": "", "extensions": "",
+                                       "aliases": [], "common": False, "patterns": {}})
+        if mime != key:
+            item["aliases"].append(mime)
+        for glob, weight in globs.get(mime, {}).items():
+            item["patterns"][glob] = max(weight, item["patterns"].get(glob, 0))
+    for mime, label, extensions in COMMON_TYPES:
+        catalog[canonical(mime)].update(label=label, extensions=extensions, common=True)
+    for item in catalog.values():
+        patterns = item.pop("patterns")
+        suffixes = [glob[1:] if glob.startswith("*.") else glob
+                    for glob in sorted(patterns, key=lambda glob: (-patterns[glob], glob))]
+        item["patterns"] = suffixes
+        if not item["extensions"]:
+            item["extensions"] = ", ".join(suffixes)
+    return catalog, types
+
+
+def app_info_for_type(mime: str, gio: Any) -> tuple[str, list[dict[str, str]]]:
+    active = gio.AppInfo.get_default_for_type(mime, False)
+    apps = ([active] if active else []) + gio.AppInfo.get_all_for_type(mime)
+    choices = {}
+    for app in apps:
+        desktop_id = app.get_id()
+        if not desktop_id or desktop_id in choices:
+            continue
+        icon = app.get_icon()
+        if isinstance(icon, gio.ThemedIcon):
+            icon_name = next(iter(icon.get_names()), "")
+        elif isinstance(icon, gio.FileIcon):
+            icon_name = icon.get_file().get_path() or ""
+        else:
+            icon_name = ""
+        choices[desktop_id] = {"id": desktop_id, "name": app.get_display_name(), "icon": icon_name}
+    active_id = active.get_id() if active else ""
+    return active_id or "", list(choices.values())
 
 
 def gio_mime(mime: str, desktop_id: str = "") -> subprocess.CompletedProcess[str]:
@@ -466,25 +577,36 @@ def mime_handlers(mime: str) -> tuple[str, list[str]]:
 
 
 def default_apps() -> dict[str, Any]:
-    _, desktop_ids = desktop_entries(include_no_display=True)
-    rows = []
+    catalog, _ = association_catalog()
     try:
-        for mime, label, extensions in DEFAULT_TYPES:
-            active, candidates = mime_handlers(mime)
-            choices = []
-            for desktop_id in candidates:
-                metadata = desktop_ids.get(desktop_id.removesuffix(".desktop"), {})
-                choices.append({"id": desktop_id, "name": metadata.get("name", desktop_id),
-                                "icon": local_icon(metadata.get("icon", ""))})
-            rows.append({"mime": mime, "label": label, "extensions": extensions,
-                         "active": active, "choices": choices})
-    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
-        return {"ok": False, "detail": str(exc)}
+        from gi.repository import Gio
+    except ImportError:
+        Gio = None
+
+    if Gio is not None:
+        for mime, row in catalog.items():
+            row["label"] = row["label"] or Gio.content_type_get_description(mime) or mime
+            row["active"], row["choices"] = app_info_for_type(mime, Gio)
+    else:
+        _, desktop_ids = desktop_entries(include_no_display=True)
+        try:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for row, (active, candidates) in zip(catalog.values(), pool.map(mime_handlers, catalog)):
+                    choices = []
+                    for desktop_id in candidates:
+                        metadata = desktop_ids.get(desktop_id.removesuffix(".desktop"), {})
+                        choices.append({"id": desktop_id, "name": metadata.get("name", desktop_id),
+                                        "icon": local_icon(metadata.get("icon", ""))})
+                    row.update(label=row["label"] or row["mime"], active=active, choices=choices)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            return {"ok": False, "detail": str(exc)}
+
+    rows = sorted(catalog.values(), key=lambda row: (not row["common"], row["label"].casefold(), row["mime"]))
     return {"ok": True, "items": rows}
 
 
 def set_default_app(mime: str, desktop_id: str, previous: str) -> dict[str, Any]:
-    if mime not in DEFAULT_MIMES:
+    if mime not in association_catalog()[1]:
         return {"ok": False, "detail": "File type not supported"}
     try:
         active, candidates = mime_handlers(mime)
@@ -535,7 +657,8 @@ class DefaultAppChanges:
 
     def apply(self, changes: Any, desktop_id: str) -> dict[str, Any]:
         with self.lock:
-            if not isinstance(changes, list) or not changes or len(changes) > len(DEFAULT_TYPES):
+            _, supported = association_catalog()
+            if not isinstance(changes, list) or not changes or len(changes) > len(supported):
                 return {"ok": False, "detail": "No file types to change"}
             types = {}
             for item in changes:
@@ -543,7 +666,7 @@ class DefaultAppChanges:
                     return {"ok": False, "detail": "Invalid list of file types"}
                 mime = item["mime"]
                 previous = item.get("previous")
-                if mime not in DEFAULT_MIMES or mime in types or not isinstance(previous, str):
+                if mime not in supported or mime in types or not isinstance(previous, str):
                     return {"ok": False, "detail": "Invalid list of file types"}
                 types[mime] = previous
 
